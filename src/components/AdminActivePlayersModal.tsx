@@ -21,6 +21,7 @@ import {
   Check,
 } from "lucide-react";
 import { DEFAULT_COMMUNITY_USERS, isBotAccount } from "../data/communityUsers";
+import { hasExpressBackend, getLatestPresenceMap, subscribeToRealtimePresence } from "../supabase";
 
 interface Props {
   isOpen: boolean;
@@ -91,8 +92,21 @@ export const AdminActivePlayersModal: React.FC<Props> = ({
     return () => clearInterval(interval);
   }, [isOpen]);
 
-  // Fetch live server presence
+  // Fetch Supabase Realtime Presence + optional Express /api/presence
   const fetchPresence = async () => {
+    const supaMap = getLatestPresenceMap();
+    setServerPresenceMap((prev) => {
+      const next = { ...prev };
+      Object.entries(supaMap).forEach(([email, entry]) => {
+        next[email] = {
+          lastActiveAt: Number(entry.lastActiveAt) || Date.now(),
+          isOnline: entry.isOnline === true,
+        };
+      });
+      return next;
+    });
+
+    if (!(await hasExpressBackend())) return;
     try {
       const res = await fetch("/api/presence");
       if (res.ok) {
@@ -107,18 +121,38 @@ export const AdminActivePlayersModal: React.FC<Props> = ({
               };
             }
           });
-          setServerPresenceMap(map);
+          setServerPresenceMap((prev) => ({ ...prev, ...map }));
         }
       }
     } catch {}
   };
 
+  // Subscribe to Supabase Realtime Presence + optional Express /api/presence
   useEffect(() => {
-    if (isOpen) {
-      fetchPresence();
-      const interval = setInterval(fetchPresence, 8000);
-      return () => clearInterval(interval);
-    }
+    if (!isOpen) return;
+
+    const mergePresence = (supaMap: Record<string, any>) => {
+      setServerPresenceMap((prev) => {
+        const next = { ...prev };
+        Object.entries(supaMap).forEach(([email, entry]) => {
+          next[email] = {
+            lastActiveAt: Number(entry.lastActiveAt) || Date.now(),
+            isOnline: entry.isOnline === true,
+          };
+        });
+        return next;
+      });
+    };
+
+    mergePresence(getLatestPresenceMap());
+    const unsubscribe = subscribeToRealtimePresence(mergePresence);
+
+    fetchPresence();
+    const interval = setInterval(fetchPresence, 10000);
+    return () => {
+      unsubscribe();
+      clearInterval(interval);
+    };
   }, [isOpen]);
 
   // Filter genuine real players

@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { X, Upload, Sparkles, CheckCircle2, AlertCircle, Loader2, MessageCircle, Copy, Check } from "lucide-react";
 import { OFFICIAL_PAGO_MOVIL, OFFICIAL_WHATSAPP } from "../constants/contact";
+import { hasExpressBackend } from "../supabase";
 
 interface Props {
   isOpen: boolean;
@@ -37,6 +38,11 @@ export const RechargeModal: React.FC<Props> = ({ isOpen, onClose, onSubmit }) =>
     reader.onload = async (event) => {
       const base64 = event.target?.result as string;
       setVoucherImage(base64);
+
+      if (!(await hasExpressBackend())) {
+        setScanMessage("Comprobante adjuntado. Ingresa el monto y número de referencia bancaria.");
+        return;
+      }
 
       // Trigger Gemini AI scan of the receipt!
       setIsScanning(true);

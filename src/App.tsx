@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   UserProfile,
   BingoCard,
@@ -16,7 +16,24 @@ import {
 import { generateAllCartons, evaluateCardFigure, getBallLetter } from "./utils/bingo";
 import { audioEngine } from "./utils/audio";
 import { DEFAULT_COMMUNITY_USERS, isBotAccount } from "./data/communityUsers";
-import { subscribeToUsers, saveUserToSupabase, subscribeToAdminEarnings, saveAdminEarningToSupabase } from "./supabase";
+import {
+  subscribeToUsers,
+  saveUserToSupabase,
+  subscribeToAdminEarnings,
+  saveAdminEarningToSupabase,
+  subscribeToGlobalGameSync,
+  publishGameSyncState,
+  trackRealtimePresence,
+  subscribeToRealtimePresence,
+  GlobalGameSyncSnapshot,
+  RealtimePresenceEntry,
+  hasExpressBackend,
+  saveRechargeRequestToSupabase,
+  saveWithdrawRequestToSupabase,
+  sendNotificationToSupabase,
+  fetchUserFromSupabaseByEmail,
+  CLIENT_INSTANCE_ID,
+} from "./supabase";
 import { AuthScreen } from "./components/AuthScreen";
 import { AdminLobby } from "./components/AdminLobby";
 import { PlayerLobby } from "./components/PlayerLobby";
@@ -97,7 +114,16 @@ export default function App() {
   const [currentBall, setCurrentBall] = useState<number | null>(null);
   const [autoMode, setAutoMode] = useState<boolean>(false);
   const [drawIntervalSeconds, setDrawIntervalSeconds] = useState<number>(4);
-  const [cartonPrice, setCartonPrice] = useState<number>(60);
+  const [cartonPrice, setCartonPrice] = useState<number>(() => {
+    try {
+      const stored = localStorage.getItem("chamo_carton_price_v1");
+      if (stored) {
+        const val = Number(stored);
+        if (!isNaN(val) && val > 0) return val;
+      }
+    } catch {}
+    return 60;
+  });
   // Pozo total bruto (ej: 1000 VES). Plata en juego muestra 800 VES (80%), Admin gana 20% (200 VES)
   const [grossPot, setGrossPot] = useState<number>(() => {
     try {
@@ -110,13 +136,6 @@ export default function App() {
     return 1000;
   });
   const plataEnJuego = useMemo(() => Number((grossPot * 0.8).toFixed(2)), [grossPot]);
-  const handleUpdatePlataEnJuego = useCallback((newPlata: number) => {
-    const newGross = Number((newPlata / 0.8).toFixed(2));
-    setGrossPot(newGross);
-    try {
-      localStorage.setItem("chamo_gross_pot_v1", String(newGross));
-    } catch {}
-  }, []);
 
   // 4. Room Countdown Timer State
   const [roomSeconds, setRoomSeconds] = useState<number>(1800);
@@ -162,6 +181,10 @@ export default function App() {
     return DEFAULT_COMMUNITY_USERS;
   });
 
+  const [realtimePresenceMap, setRealtimePresenceMap] = useState<
+    Record<string, RealtimePresenceEntry>
+  >({});
+
   const [wonGamesHistory, setWonGamesHistory] = useState<WonGameRecord[]>(() => {
     try {
       const stored = localStorage.getItem("chamo_won_games_v1");
@@ -202,7 +225,7 @@ export default function App() {
     }
   });
 
-  // 7. Torneo Billetal State (Synchronized with Backend /api/torneo)
+  // 7. Torneo Billetal State (Synchronized with Supabase & optional Express backend)
   const [torneoConfig, setTorneoConfig] = useState<TorneoBilletalConfig>(() => {
     try {
       const stored = localStorage.getItem("chamo_torneo_config_v1");
@@ -210,6 +233,98 @@ export default function App() {
     } catch {}
     return DEFAULT_TORNEO_CONFIG;
   });
+
+  // Live Snapshot Ref for real-time bidirectional synchronization with Supabase
+  const syncVersionRef = useRef<number>(0);
+  const lastSyncAtRef = useRef<number>(0);
+  const lastLocalUserUpdateRef = useRef<number>(0);
+  const timerUpdatedAtRef = useRef<number>(Date.now());
+  const latestRoomSnapshotRef = useRef<GlobalGameSyncSnapshot>({
+    version: 0,
+    updatedAt: 0,
+    senderId: CLIENT_INSTANCE_ID,
+    drawnBalls: [],
+    currentBall: null,
+    autoMode: false,
+    drawIntervalSeconds: 4,
+    roomSeconds: 1800,
+    configuredRoomDuration: 1800,
+    isRoomTimerPaused: false,
+    timerUpdatedAt: Date.now(),
+    grossPot: 1000,
+    cartonPrice: 60,
+    purchasedCardIds: [1],
+    isMaintenanceMode: false,
+    torneoConfig: DEFAULT_TORNEO_CONFIG,
+    winnerAnnouncement: null,
+    currentWonGame: null,
+    wonGamesHistory: [],
+    rechargeRequests: [],
+    withdrawRequests: [],
+  });
+
+  // Keep snapshot ref synced with latest React state
+  latestRoomSnapshotRef.current = {
+    version: syncVersionRef.current,
+    updatedAt: lastSyncAtRef.current,
+    senderId: CLIENT_INSTANCE_ID,
+    drawnBalls,
+    currentBall,
+    autoMode,
+    drawIntervalSeconds,
+    roomSeconds,
+    configuredRoomDuration,
+    isRoomTimerPaused,
+    timerUpdatedAt: timerUpdatedAtRef.current,
+    grossPot,
+    cartonPrice,
+    purchasedCardIds,
+    isMaintenanceMode,
+    torneoConfig,
+    winnerAnnouncement,
+    currentWonGame,
+    wonGamesHistory,
+    rechargeRequests,
+    withdrawRequests,
+  };
+
+  const emitRoomSync = useCallback(
+    (overrides: Partial<GlobalGameSyncSnapshot> = {}, skipDatabase = false) => {
+      const now = Date.now();
+      syncVersionRef.current += 1;
+      lastSyncAtRef.current = now;
+      if (
+        overrides.roomSeconds !== undefined ||
+        overrides.isRoomTimerPaused !== undefined ||
+        overrides.configuredRoomDuration !== undefined
+      ) {
+        timerUpdatedAtRef.current = now;
+      }
+      const nextSnap: GlobalGameSyncSnapshot = {
+        ...latestRoomSnapshotRef.current,
+        ...overrides,
+        version: syncVersionRef.current,
+        updatedAt: now,
+        senderId: CLIENT_INSTANCE_ID,
+        timerUpdatedAt: overrides.timerUpdatedAt ?? timerUpdatedAtRef.current,
+      };
+      latestRoomSnapshotRef.current = nextSnap;
+      publishGameSyncState(nextSnap, { skipDatabase }).catch(() => {});
+    },
+    []
+  );
+
+  const handleUpdatePlataEnJuego = useCallback(
+    (newPlata: number) => {
+      const newGross = Number((newPlata / 0.8).toFixed(2));
+      setGrossPot(newGross);
+      try {
+        localStorage.setItem("chamo_gross_pot_v1", String(newGross));
+      } catch {}
+      emitRoomSync({ grossPot: newGross });
+    },
+    [emitRoomSync]
+  );
 
   // 8. Toast Notifications
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -274,15 +389,13 @@ export default function App() {
 
   // 11b. Real-time Supabase Users Listener: Syncs all genuinely registered users across devices
   useEffect(() => {
-    const unsubscribe = subscribeToUsers((firestoreUsers) => {
-      if (firestoreUsers && Array.isArray(firestoreUsers)) {
+    const unsubscribe = subscribeToUsers((remoteUsers) => {
+      if (remoteUsers && Array.isArray(remoteUsers)) {
         setRegisteredUsers((prev) => {
           const map = new Map<string, RegisteredUser>();
-          // Add default base real account
           DEFAULT_COMMUNITY_USERS.forEach((u) => {
             map.set(u.email.toLowerCase().trim(), { ...u });
           });
-          // Merge current local registered non-bot users
           prev.forEach((u) => {
             if (u && u.email && !isBotAccount(u.email, u.id)) {
               const key = u.email.toLowerCase().trim();
@@ -290,14 +403,17 @@ export default function App() {
               map.set(key, { ...existing, ...u });
             }
           });
-          // Merge Firestore users
-          firestoreUsers.forEach((u) => {
+          remoteUsers.forEach((u) => {
             if (u && u.email && !isBotAccount(u.email, u.id)) {
               const key = u.email.toLowerCase().trim();
               const existing = map.get(key);
               map.set(key, {
                 ...existing,
                 ...u,
+                avatar:
+                  u.avatar && u.avatar !== "👤"
+                    ? u.avatar
+                    : existing?.avatar || u.avatar || "👤",
                 id: u.id || existing?.id || `user-${key}`,
               });
             }
@@ -309,26 +425,68 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // 11c. Persist Current User profile into Supabase so other players immediately see them
+  // 11c. Hydrate & live-sync currentUser balance/ban state from Supabase registeredUsers
   useEffect(() => {
-    if (currentUser && currentUser.role === "PLAYER" && !isBotAccount(currentUser.email)) {
-      saveUserToSupabase({
-        id: currentUser.id || `reg-${currentUser.email.replace(/[^a-zA-Z0-9]/g, "_")}`,
-        name: currentUser.name,
-        email: currentUser.email,
-        balance: currentUser.balance || 0,
-        gender: currentUser.gender || "MALE",
-        pagoMovilPhone: currentUser.pagoMovilPhone,
-        pagoMovilBank: currentUser.pagoMovilBank,
-        pagoMovilId: currentUser.pagoMovilId,
-        avatar: currentUser.avatar || "🤠",
-        registeredAt: new Date().toISOString(),
-        lastActiveAt: Date.now(),
-        isOnline: true,
-        stats: currentUser.stats || { cartones: 12, bingos: 3, victorias: 3 },
-      }).catch(() => {});
+    if (!currentUser || currentUser.role !== "PLAYER") return;
+    if (Date.now() - lastLocalUserUpdateRef.current < 2500) return;
+
+    const cleanEmail = currentUser.email.toLowerCase().trim();
+    const remote = registeredUsers.find(
+      (u) => u.email?.toLowerCase().trim() === cleanEmail
+    );
+    if (!remote) return;
+
+    const nextBalance =
+      typeof remote.balance === "number" ? Number(remote.balance) : currentUser.balance;
+    const nextBanned = Boolean(remote.isBanned);
+
+    if (
+      nextBalance !== currentUser.balance ||
+      nextBanned !== Boolean(currentUser.isBanned) ||
+      remote.bannedReason !== currentUser.bannedReason
+    ) {
+      setCurrentUser((prev) => {
+        if (!prev || prev.email.toLowerCase().trim() !== cleanEmail) return prev;
+        return {
+          ...prev,
+          balance: nextBalance,
+          isBanned: nextBanned,
+          bannedReason: remote.bannedReason,
+          bannedAt: remote.bannedAt,
+          stats: remote.stats || prev.stats,
+        };
+      });
     }
-  }, [currentUser?.email, currentUser?.balance, currentUser?.name, currentUser?.avatar]);
+  }, [registeredUsers, currentUser?.email]);
+
+  // 11c-2. Fetch fresh profile from Supabase on initial boot for current player
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== "PLAYER") return;
+    let active = true;
+    fetchUserFromSupabaseByEmail(currentUser.email).then((remote) => {
+      if (!active || !remote) return;
+      if (Date.now() - lastLocalUserUpdateRef.current < 2500) return;
+      setCurrentUser((prev) => {
+        if (!prev || prev.email.toLowerCase().trim() !== remote.email.toLowerCase().trim()) {
+          return prev;
+        }
+        return {
+          ...prev,
+          name: remote.name || prev.name,
+          balance: typeof remote.balance === "number" ? remote.balance : prev.balance,
+          avatar: remote.avatar && remote.avatar !== "👤" ? remote.avatar : prev.avatar,
+          isBanned: remote.isBanned ?? prev.isBanned,
+          bannedReason: remote.bannedReason ?? prev.bannedReason,
+          pagoMovilPhone: remote.pagoMovilPhone || prev.pagoMovilPhone,
+          pagoMovilBank: remote.pagoMovilBank || prev.pagoMovilBank,
+          pagoMovilId: remote.pagoMovilId || prev.pagoMovilId,
+        };
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.email]);
 
   // 11d. Sync Registered Users in localStorage
   useEffect(() => {
@@ -357,71 +515,249 @@ export default function App() {
     } catch {}
   }, [history]);
 
-  // 13. Real-time Torneo Billetal Sync with Backend (/api/torneo)
+  // 12b. MASTER SUPABASE REALTIME SYNC (Tombola, Timer, Pot, Cartons, Torneo, Recharges, Withdraws, Maintenance, Winners)
   useEffect(() => {
-    if (typeof window !== "undefined" && window.location.protocol === "file:") {
-      return;
-    }
-    let isMounted = true;
+    const unsubscribePresence = subscribeToRealtimePresence((map) => {
+      setRealtimePresenceMap(map);
+    });
 
-    const fetchTorneoStatus = async () => {
-      try {
-        const res = await fetch("/api/torneo");
-        if (res.ok) {
-          const data = await res.json();
-          if (isMounted && data && typeof data.isEnabled === "boolean") {
-            setTorneoConfig((prev) => {
-              if (
-                prev.isEnabled !== data.isEnabled ||
-                prev.prizeVES !== data.prizeVES ||
-                prev.registeredCount !== data.registeredCount ||
-                prev.lastUpdated !== data.lastUpdated
-              ) {
-                // If changed by admin, show subtle notification for players
-                if (currentUser && currentUser.role === "PLAYER" && prev.isEnabled !== data.isEnabled) {
-                  if (data.isEnabled) {
-                    addToast({
-                      title: "🏆 ¡Torneo Billetal Habilitado!",
-                      message: `El Administrador ha abierto el Torneo Billetal. Pozo: ${(data.prizeVES || 15000).toLocaleString()} VES.`,
-                      type: "ball",
-                      ballLetter: "B",
-                      ballNumber: 7,
-                    });
-                  } else {
-                    addToast({
-                      title: "🔒 Torneo Billetal Cerrado",
-                      message: "El Administrador ha cerrado el Torneo Billetal para los usuarios.",
-                      type: "warning",
-                    });
-                  }
-                }
-                try {
-                  localStorage.setItem("chamo_torneo_config_v1", JSON.stringify(data));
-                } catch {}
-                return data;
+    const unsubscribeRoom = subscribeToGlobalGameSync({
+      onGameState: (snap) => {
+        if (!snap || typeof snap !== "object") return;
+        if (snap.updatedAt && snap.updatedAt < lastSyncAtRef.current) return;
+
+        const prevSnap = latestRoomSnapshotRef.current;
+        lastSyncAtRef.current = Math.max(lastSyncAtRef.current, snap.updatedAt || Date.now());
+        syncVersionRef.current = Math.max(syncVersionRef.current, snap.version || 0);
+
+        // Tombola sync + ball draw notification/sound for players
+        if (Array.isArray(snap.drawnBalls)) {
+          setDrawnBalls(snap.drawnBalls);
+        }
+        if (snap.currentBall !== undefined) {
+          if (
+            snap.currentBall !== null &&
+            snap.currentBall !== prevSnap.currentBall &&
+            (snap.drawnBalls?.length || 0) > (prevSnap.drawnBalls?.length || 0)
+          ) {
+            const isLucky = isSpecialLuckyBall(snap.currentBall);
+            if (isLucky) {
+              audioEngine.playSpecialBallFanfare();
+            } else {
+              audioEngine.playBallDrawn(snap.currentBall);
+            }
+          }
+          setCurrentBall(snap.currentBall);
+        }
+        if (typeof snap.autoMode === "boolean") setAutoMode(snap.autoMode);
+        if (typeof snap.drawIntervalSeconds === "number") {
+          setDrawIntervalSeconds(snap.drawIntervalSeconds);
+        }
+
+        // Room countdown timer sync
+        if (typeof snap.configuredRoomDuration === "number") {
+          setConfiguredRoomDuration(snap.configuredRoomDuration);
+        }
+        if (typeof snap.isRoomTimerPaused === "boolean") {
+          setIsRoomTimerPaused(snap.isRoomTimerPaused);
+        }
+        if (typeof snap.roomSeconds === "number") {
+          const dur = Math.max(10, snap.configuredRoomDuration || 1800);
+          let syncedSeconds = snap.roomSeconds;
+          if (!snap.isRoomTimerPaused && snap.timerUpdatedAt) {
+            const elapsedSec = Math.floor(Math.max(0, Date.now() - snap.timerUpdatedAt) / 1000);
+            syncedSeconds = ((syncedSeconds - elapsedSec) % dur + dur) % dur || dur;
+          }
+          timerUpdatedAtRef.current = Date.now();
+          setRoomSeconds(syncedSeconds);
+        }
+
+        // Economy, Pot & Cartons sync
+        if (typeof snap.grossPot === "number" && snap.grossPot > 0) {
+          setGrossPot(snap.grossPot);
+          try {
+            localStorage.setItem("chamo_gross_pot_v1", String(snap.grossPot));
+          } catch {}
+        }
+        if (typeof snap.cartonPrice === "number" && snap.cartonPrice > 0) {
+          setCartonPrice(snap.cartonPrice);
+          try {
+            localStorage.setItem("chamo_carton_price_v1", String(snap.cartonPrice));
+          } catch {}
+        }
+        if (Array.isArray(snap.purchasedCardIds)) {
+          setPurchasedCardIds(snap.purchasedCardIds);
+          try {
+            localStorage.setItem("chamo_purchased_cartons_v1", JSON.stringify(snap.purchasedCardIds));
+          } catch {}
+        }
+
+        // Maintenance sync
+        if (typeof snap.isMaintenanceMode === "boolean") {
+          setIsMaintenanceMode(snap.isMaintenanceMode);
+          try {
+            localStorage.setItem("chamo_maintenance_v1", snap.isMaintenanceMode ? "true" : "false");
+          } catch {}
+        }
+
+        // Torneo Billetal sync
+        if (snap.torneoConfig && typeof snap.torneoConfig.isEnabled === "boolean") {
+          setTorneoConfig((prev) => {
+            if (
+              currentUser &&
+              currentUser.role === "PLAYER" &&
+              prev.isEnabled !== snap.torneoConfig.isEnabled
+            ) {
+              if (snap.torneoConfig.isEnabled) {
+                addToast({
+                  title: "🏆 ¡Torneo Billetal Habilitado!",
+                  message: `El Administrador ha abierto el Torneo Billetal. Pozo: ${(snap.torneoConfig.prizeVES || 15000).toLocaleString()} VES.`,
+                  type: "ball",
+                  ballLetter: "B",
+                  ballNumber: 7,
+                });
+              } else {
+                addToast({
+                  title: "🔒 Torneo Billetal Cerrado",
+                  message: "El Administrador ha cerrado el Torneo Billetal para los usuarios.",
+                  type: "warning",
+                });
               }
-              return prev;
+            }
+            try {
+              localStorage.setItem("chamo_torneo_config_v1", JSON.stringify(snap.torneoConfig));
+            } catch {}
+            return snap.torneoConfig;
+          });
+        }
+
+        // Recharges & Withdrawals sync (preserving any large local voucherImage if broadcast stripped it)
+        if (Array.isArray(snap.rechargeRequests)) {
+          setRechargeRequests((prev) => {
+            const voucherMap = new Map<string, string>();
+            prev.forEach((r) => {
+              if (r.voucherImage) voucherMap.set(r.id, r.voucherImage);
             });
+            return snap.rechargeRequests.map((r) => ({
+              ...r,
+              voucherImage: r.voucherImage || voucherMap.get(r.id),
+            }));
+          });
+        }
+        if (Array.isArray(snap.withdrawRequests)) {
+          setWithdrawRequests(snap.withdrawRequests);
+        }
+
+        // Winner announcements & history sync
+        if (Array.isArray(snap.wonGamesHistory)) {
+          setWonGamesHistory(snap.wonGamesHistory);
+          try {
+            localStorage.setItem("chamo_won_games_v1", JSON.stringify(snap.wonGamesHistory));
+          } catch {}
+        }
+        if (snap.currentWonGame !== undefined) {
+          setCurrentWonGame(snap.currentWonGame);
+        }
+        if (snap.winnerAnnouncement !== undefined) {
+          if (
+            snap.winnerAnnouncement &&
+            snap.winnerAnnouncement.id !== prevSnap.winnerAnnouncement?.id
+          ) {
+            const isSelfWinner = Boolean(
+              currentUser &&
+                snap.winnerAnnouncement.winnerEmail?.toLowerCase() ===
+                  currentUser.email.toLowerCase()
+            );
+            setWinnerAnnouncement({
+              ...snap.winnerAnnouncement,
+              isSelf: isSelfWinner,
+            });
+            audioEngine.playBingoWin();
+          } else if (!snap.winnerAnnouncement) {
+            setWinnerAnnouncement(null);
           }
         }
-      } catch {}
-    };
+      },
+      onSyncRequest: () => {
+        const snap = latestRoomSnapshotRef.current;
+        const hasState =
+          currentUser?.role === "ADMIN" ||
+          lastSyncAtRef.current > 0 ||
+          snap.drawnBalls.length > 0 ||
+          snap.rechargeRequests.length > 0 ||
+          snap.withdrawRequests.length > 0 ||
+          snap.purchasedCardIds.length > 1;
+        if (!hasState) return;
+        const delay = currentUser?.role === "ADMIN" ? 60 : 300 + Math.random() * 450;
+        setTimeout(() => {
+          publishGameSyncState(latestRoomSnapshotRef.current, { skipDatabase: true }).catch(() => {});
+        }, delay);
+      },
+    });
 
-    fetchTorneoStatus();
-    const interval = setInterval(fetchTorneoStatus, 4000);
+    return () => {
+      unsubscribePresence();
+      unsubscribeRoom();
+    };
+  }, [currentUser?.email, currentUser?.role, addToast]);
+
+  // 13. Optional Express Backend Torneo Sync (skipped automatically on GitHub Pages / WebIntoApp)
+  useEffect(() => {
+    let isMounted = true;
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    hasExpressBackend().then((hasBackend) => {
+      if (!isMounted || !hasBackend) return;
+
+      const fetchTorneoStatus = async () => {
+        try {
+          const res = await fetch("/api/torneo");
+          if (res.ok) {
+            const data = await res.json();
+            if (isMounted && data && typeof data.isEnabled === "boolean") {
+              setTorneoConfig((prev) => {
+                if (
+                  prev.isEnabled !== data.isEnabled ||
+                  prev.prizeVES !== data.prizeVES ||
+                  prev.registeredCount !== data.registeredCount ||
+                  prev.lastUpdated !== data.lastUpdated
+                ) {
+                  try {
+                    localStorage.setItem("chamo_torneo_config_v1", JSON.stringify(data));
+                  } catch {}
+                  return data;
+                }
+                return prev;
+              });
+            }
+          }
+        } catch {}
+      };
+
+      fetchTorneoStatus();
+      interval = setInterval(fetchTorneoStatus, 6000);
+    });
+
     return () => {
       isMounted = false;
-      clearInterval(interval);
+      if (interval) clearInterval(interval);
     };
-  }, [currentUser, addToast]);
+  }, []);
 
-  // 14. Presence Heartbeat with Backend
+  // 14. Presence Heartbeat (Supabase Realtime Presence ALWAYS + Express fallback if available)
   useEffect(() => {
     if (!currentUser) return;
-    if (typeof window !== "undefined" && window.location.protocol === "file:") {
-      return;
-    }
+
     const sendHeartbeat = async () => {
+      trackRealtimePresence({
+        email: currentUser.email,
+        name: currentUser.name || currentUser.email.split("@")[0],
+        avatar: currentUser.avatar || "👤",
+        role: currentUser.role,
+      });
+
+      const hasBackend = await hasExpressBackend();
+      if (!hasBackend) return;
       try {
         await fetch("/api/presence/heartbeat", {
           method: "POST",
@@ -436,10 +772,11 @@ export default function App() {
         });
       } catch {}
     };
+
     sendHeartbeat();
     const timer = setInterval(sendHeartbeat, 15000);
     return () => clearInterval(timer);
-  }, [currentUser]);
+  }, [currentUser?.email, currentUser?.name, currentUser?.avatar, currentUser?.role]);
 
   // 15. Countdown Timer Logic
   useEffect(() => {
@@ -459,7 +796,7 @@ export default function App() {
     return `${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
   }, [roomSeconds]);
 
-  // 16. Tombola Ball Drawer
+  // 16. Tombola Ball Drawer (Broadcasts instantly to all phones via Supabase)
   const handleDrawNextBall = useCallback(() => {
     setDrawnBalls((prev) => {
       const remainingBalls = Array.from({ length: 75 }, (_, i) => i + 1).filter(
@@ -477,6 +814,9 @@ export default function App() {
       const nextBall = remainingBalls[randomIdx];
       const updatedDrawn = [...prev, nextBall];
       setCurrentBall(nextBall);
+
+      // Sync to all connected devices via Supabase Realtime
+      emitRoomSync({ drawnBalls: updatedDrawn, currentBall: nextBall });
 
       // Check if this new ball triggers a win or is a Venezuelan lucky ball
       const isLucky = isSpecialLuckyBall(nextBall);
@@ -507,7 +847,7 @@ export default function App() {
 
       return updatedDrawn;
     });
-  }, [addToast, purchasedCardIds, allCards]);
+  }, [addToast, purchasedCardIds, allCards, emitRoomSync]);
 
   // Check if currentBall is a Winning Ball or Special Lucky Ball
   const { isWinningBall, isSpecialBall, specialBallLabel } = useMemo(() => {
@@ -551,21 +891,22 @@ export default function App() {
     setDrawnBalls([]);
     setCurrentBall(null);
     setAutoMode(false);
+    emitRoomSync({ drawnBalls: [], currentBall: null, autoMode: false });
     addToast({
       title: "Tómbola Reiniciada",
       message: "Se han regresado las 75 bolas a la tómbola.",
       type: "info",
     });
-  }, [addToast]);
+  }, [addToast, emitRoomSync]);
 
-  // Auto Tombola interval
+  // Auto Tombola interval (Only ADMIN drives automatic draws so clients don't race/duplicate balls)
   useEffect(() => {
-    if (!autoMode) return;
+    if (!autoMode || currentUser?.role !== "ADMIN") return;
     const interval = setInterval(() => {
       handleDrawNextBall();
     }, drawIntervalSeconds * 1000);
     return () => clearInterval(interval);
-  }, [autoMode, drawIntervalSeconds, handleDrawNextBall]);
+  }, [autoMode, drawIntervalSeconds, handleDrawNextBall, currentUser?.role]);
 
   // 17. Admin Updates Torneo Billetal Handler
   const handleUpdateTorneoConfig = async (newConfig: TorneoBilletalConfig) => {
@@ -574,13 +915,17 @@ export default function App() {
       localStorage.setItem("chamo_torneo_config_v1", JSON.stringify(newConfig));
     } catch {}
 
-    try {
-      await fetch("/api/torneo", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(newConfig),
-      });
-    } catch {}
+    emitRoomSync({ torneoConfig: newConfig });
+
+    if (await hasExpressBackend()) {
+      try {
+        await fetch("/api/torneo", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(newConfig),
+        });
+      } catch {}
+    }
 
     if (newConfig.isEnabled) {
       addToast({
@@ -617,13 +962,37 @@ export default function App() {
     }
 
     // Deduct exact total and update player
+    const newBal = Number((userBal - totalRequired).toFixed(2));
+    lastLocalUserUpdateRef.current = Date.now();
     const updatedUser: UserProfile = {
       ...currentUser,
-      balance: Number((userBal - totalRequired).toFixed(2)),
+      balance: newBal,
     };
     setCurrentUser(updatedUser);
 
     const cleanEmail = currentUser.email.toLowerCase().trim();
+    setRegisteredUsers((prev) =>
+      prev.map((u) => (u.email.toLowerCase().trim() === cleanEmail ? { ...u, balance: newBal } : u))
+    );
+    saveUserToSupabase({
+      id: cleanEmail,
+      name: currentUser.name || cleanEmail.split("@")[0],
+      email: cleanEmail,
+      balance: newBal,
+      gender: currentUser.gender || "MALE",
+      avatar: currentUser.avatar || "👤",
+      pagoMovilPhone: currentUser.pagoMovilPhone,
+      pagoMovilBank: currentUser.pagoMovilBank,
+      pagoMovilId: currentUser.pagoMovilId,
+      registeredAt: new Date().toISOString(),
+      isOnline: true,
+      stats: {
+        cartones: currentUser.stats?.cartones || 0,
+        bingos: currentUser.stats?.bingos || 0,
+        victorias: currentUser.stats?.victorias || 0,
+      },
+    }).catch(() => {});
+
     const currentReg = torneoConfig.registeredUsers || [];
     const isAlreadyReg = currentReg.includes(cleanEmail);
     const updatedConfig: TorneoBilletalConfig = {
@@ -633,13 +1002,17 @@ export default function App() {
       lastUpdated: Date.now(),
     };
     setTorneoConfig(updatedConfig);
-    try {
-      await fetch("/api/torneo", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updatedConfig),
-      });
-    } catch {}
+    emitRoomSync({ torneoConfig: updatedConfig });
+
+    if (await hasExpressBackend()) {
+      try {
+        await fetch("/api/torneo", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(updatedConfig),
+        });
+      } catch {}
+    }
 
     // Record transaction
     const newTx: HistoryRecord = {
@@ -716,18 +1089,43 @@ export default function App() {
     }
 
     const newBalance = Number((userBal - cartonPrice).toFixed(2));
+    lastLocalUserUpdateRef.current = Date.now();
     const updatedUser = { ...currentUser, balance: newBalance };
     setCurrentUser(updatedUser);
 
-    setPurchasedCardIds((prev) => {
-      const next = [...prev, id];
-      try {
-        localStorage.setItem("chamo_purchased_cartons_v1", JSON.stringify(next));
-      } catch {}
-      return next;
-    });
+    const cleanEmail = currentUser.email.toLowerCase().trim();
+    setRegisteredUsers((prev) =>
+      prev.map((u) => (u.email.toLowerCase().trim() === cleanEmail ? { ...u, balance: newBalance } : u))
+    );
+    saveUserToSupabase({
+      id: cleanEmail,
+      name: currentUser.name || cleanEmail.split("@")[0],
+      email: cleanEmail,
+      balance: newBalance,
+      gender: currentUser.gender || "MALE",
+      avatar: currentUser.avatar || "👤",
+      pagoMovilPhone: currentUser.pagoMovilPhone,
+      pagoMovilBank: currentUser.pagoMovilBank,
+      pagoMovilId: currentUser.pagoMovilId,
+      registeredAt: new Date().toISOString(),
+      isOnline: true,
+      stats: {
+        cartones: (currentUser.stats?.cartones || 0) + 1,
+        bingos: currentUser.stats?.bingos || 0,
+        victorias: currentUser.stats?.victorias || 0,
+      },
+    }).catch(() => {});
 
-    setGrossPot((prev) => prev + cartonPrice);
+    const nextPurchased = [...purchasedCardIds, id];
+    const nextGross = Number((grossPot + cartonPrice).toFixed(2));
+    setPurchasedCardIds(nextPurchased);
+    setGrossPot(nextGross);
+    try {
+      localStorage.setItem("chamo_purchased_cartons_v1", JSON.stringify(nextPurchased));
+      localStorage.setItem("chamo_gross_pot_v1", String(nextGross));
+    } catch {}
+
+    emitRoomSync({ purchasedCardIds: nextPurchased, grossPot: nextGross });
 
     const newTx: HistoryRecord = {
       id: `trx-${Date.now()}`,
@@ -806,6 +1204,7 @@ export default function App() {
       const winnerPrizeToCredit = isDuoWin ? duoEachPrize : soloPrize;
 
       // 1. ACREDITACIÓN AUTOMÁTICA AL SALDO DEL JUGADOR GANADOR EN BINGO EL CHAMO:
+      lastLocalUserUpdateRef.current = Date.now();
       const updatedBalance = Number(((currentUser?.balance || 0) + winnerPrizeToCredit).toFixed(2));
       const updatedWins = ((currentUser?.stats?.victorias ?? currentUser?.stats?.bingos ?? 0) + 1);
 
@@ -935,6 +1334,34 @@ export default function App() {
       });
       saveAdminEarningToSupabase(newEarning).catch(() => {});
 
+      const wonRec: WonGameRecord = {
+        id: `won-${Date.now()}`,
+        gameId: newEarning.gameId,
+        winnerName,
+        winnerEmail,
+        winnerAvatar,
+        cartonId: targetId,
+        patternName: evalResult.patternName,
+        winningBall: lastBall,
+        winningBallLetter: getBallLetter(lastBall),
+        missedBalls: 0,
+        wonAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        timestamp: Date.now(),
+        prizeAmountVES: winnerPrizeToCredit,
+        plataEnJuego: prize80,
+        status: "PAID",
+        isDuoWin,
+        duoPartnerEmail: isDuoWin ? duoPartnerEmail : undefined,
+        duoPartnerName: isDuoWin ? duoPartnerName : undefined,
+        winnerPrizeVES: winnerPrizeToCredit,
+        duoPartnerPrizeVES: isDuoWin ? duoEachPrize : undefined,
+      };
+      const nextWonHistory = [wonRec, ...wonGamesHistory].slice(0, 30);
+      setWonGamesHistory(nextWonHistory);
+      try {
+        localStorage.setItem("chamo_won_games_v1", JSON.stringify(nextWonHistory));
+      } catch {}
+
       // 3. TODOS LOS CARTONES VUELVEN A LA TIENDA:
       setPurchasedCardIds([]);
       try {
@@ -969,6 +1396,15 @@ export default function App() {
       };
       setWinnerAnnouncement(announcement);
       audioEngine.playBingoWin();
+
+      emitRoomSync({
+        purchasedCardIds: [],
+        drawnBalls: [],
+        currentBall: null,
+        autoMode: false,
+        wonGamesHistory: nextWonHistory,
+        winnerAnnouncement: { ...announcement, isSelf: false },
+      });
 
       addToast({
         title: "🎉 ¡BINGO GANADO! Saldo Acreditado",
@@ -1041,8 +1477,11 @@ export default function App() {
       estado: "PENDIENTE",
       voucherImage: data.voucherImage,
     };
-    setRechargeRequests((prev) => [newReq, ...prev]);
+    const nextRecharges = [newReq, ...rechargeRequests];
+    setRechargeRequests(nextRecharges);
     setRechargeModalOpen(false);
+    saveRechargeRequestToSupabase(newReq).catch(() => {});
+    emitRoomSync({ rechargeRequests: nextRecharges });
     addToast({
       title: "Solicitud de Recarga Enviada",
       message: `Tu pago de ${data.monto.toFixed(2)} VES fue recibido y está en verificación.`,
@@ -1068,8 +1507,29 @@ export default function App() {
       return;
     }
 
-    const updatedUser = { ...currentUser, balance: Number((userBal - data.monto).toFixed(2)) };
+    const newBal = Number((userBal - data.monto).toFixed(2));
+    lastLocalUserUpdateRef.current = Date.now();
+    const updatedUser = { ...currentUser, balance: newBal };
     setCurrentUser(updatedUser);
+
+    const cleanEmail = currentUser.email.toLowerCase().trim();
+    setRegisteredUsers((prev) =>
+      prev.map((u) => (u.email.toLowerCase().trim() === cleanEmail ? { ...u, balance: newBal } : u))
+    );
+    saveUserToSupabase({
+      id: cleanEmail,
+      name: currentUser.name || cleanEmail.split("@")[0],
+      email: cleanEmail,
+      balance: newBal,
+      gender: currentUser.gender || "MALE",
+      avatar: currentUser.avatar || "👤",
+      pagoMovilPhone: currentUser.pagoMovilPhone,
+      pagoMovilBank: currentUser.pagoMovilBank,
+      pagoMovilId: currentUser.pagoMovilId,
+      registeredAt: new Date().toISOString(),
+      isOnline: true,
+      stats: currentUser.stats,
+    }).catch(() => {});
 
     const newReq: WithdrawRequest = {
       id: data.transactionId,
@@ -1081,8 +1541,11 @@ export default function App() {
       fecha: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
       estado: "PENDIENTE",
     };
-    setWithdrawRequests((prev) => [newReq, ...prev]);
+    const nextWithdraws = [newReq, ...withdrawRequests];
+    setWithdrawRequests(nextWithdraws);
     setWithdrawModalOpen(false);
+    saveWithdrawRequestToSupabase(newReq).catch(() => {});
+    emitRoomSync({ withdrawRequests: nextWithdraws });
 
     const newTx: HistoryRecord = {
       id: `trx-${Date.now()}`,
@@ -1102,38 +1565,79 @@ export default function App() {
 
   // 23. Admin Approvals
   const handleApproveRecharge = (id: string, approvedAmount?: number) => {
-    setRechargeRequests((prev) =>
-      prev.map((r) => {
-        if (r.id === id) {
-          const finalMonto = approvedAmount !== undefined ? approvedAmount : r.monto;
-          // Credit user if in local registered list
-          setRegisteredUsers((users) =>
-            users.map((u) => {
-              if (u.email.toLowerCase() === r.email.toLowerCase()) {
-                return { ...u, balance: (u.balance || 0) + finalMonto };
-              }
-              return u;
-            })
-          );
-          if (currentUser && currentUser.email.toLowerCase() === r.email.toLowerCase()) {
-            setCurrentUser((u) => (u ? { ...u, balance: (u.balance || 0) + finalMonto } : null));
+    const target = rechargeRequests.find((r) => r.id === id);
+    const nextRecharges = rechargeRequests.map((r) => {
+      if (r.id !== id) return r;
+      const finalMonto = approvedAmount !== undefined ? approvedAmount : r.monto;
+      return { ...r, estado: "APROBADO" as const, monto: finalMonto };
+    });
+    setRechargeRequests(nextRecharges);
+    emitRoomSync({ rechargeRequests: nextRecharges });
+
+    if (target) {
+      const finalMonto = approvedAmount !== undefined ? approvedAmount : target.monto;
+      const updatedReq: RechargeRequest = { ...target, estado: "APROBADO", monto: finalMonto };
+      saveRechargeRequestToSupabase(updatedReq).catch(() => {});
+
+      const targetEmail = target.email.toLowerCase().trim();
+      let creditedUser: RegisteredUser | null = null;
+      setRegisteredUsers((users) =>
+        users.map((u) => {
+          if (u.email.toLowerCase().trim() === targetEmail) {
+            creditedUser = { ...u, balance: Number(((u.balance || 0) + finalMonto).toFixed(2)) };
+            return creditedUser;
           }
-          return { ...r, estado: "APROBADO", monto: finalMonto };
-        }
-        return r;
-      })
-    );
+          return u;
+        })
+      );
+      if (creditedUser) {
+        saveUserToSupabase(creditedUser).catch(() => {});
+      } else {
+        saveUserToSupabase({
+          id: targetEmail,
+          name: targetEmail.split("@")[0],
+          email: targetEmail,
+          balance: finalMonto,
+          gender: "MALE",
+          registeredAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
+
+      if (currentUser && currentUser.email.toLowerCase().trim() === targetEmail) {
+        lastLocalUserUpdateRef.current = Date.now();
+        setCurrentUser((u) =>
+          u ? { ...u, balance: Number(((u.balance || 0) + finalMonto).toFixed(2)) } : null
+        );
+      }
+
+      sendNotificationToSupabase({
+        id: `notif-rec-${Date.now()}`,
+        recipientEmail: targetEmail,
+        type: "PAYMENT",
+        title: "✅ Recarga Aprobada",
+        message: `Tu recarga de ${finalMonto.toFixed(2)} VES (Ref: ${target.ref}) ha sido acreditada.`,
+        createdAt: Date.now(),
+        read: false,
+      }).catch(() => {});
+    }
+
     addToast({
       title: "Recarga Aprobada",
-      message: `Se ha acreditado el saldo al jugador con éxito.`,
+      message: `Se ha acreditado el saldo al jugador con éxito en Supabase.`,
       type: "game_won",
     });
   };
 
   const handleRejectRecharge = (id: string, reason?: string) => {
-    setRechargeRequests((prev) =>
-      prev.map((r) => (r.id === id ? { ...r, estado: "RECHAZADO", notes: reason } : r))
+    const target = rechargeRequests.find((r) => r.id === id);
+    const nextRecharges = rechargeRequests.map((r) =>
+      r.id === id ? { ...r, estado: "RECHAZADO" as const, notes: reason } : r
     );
+    setRechargeRequests(nextRecharges);
+    emitRoomSync({ rechargeRequests: nextRecharges });
+    if (target) {
+      saveRechargeRequestToSupabase({ ...target, estado: "RECHAZADO", notes: reason }).catch(() => {});
+    }
     addToast({
       title: "Recarga Rechazada",
       message: `La solicitud fue declinada.`,
@@ -1142,15 +1646,27 @@ export default function App() {
   };
 
   const handleApproveWithdraw = (id: string, approvedAmount?: number) => {
-    setWithdrawRequests((prev) =>
-      prev.map((w) => {
-        if (w.id === id) {
-          const finalMonto = approvedAmount !== undefined ? approvedAmount : w.monto;
-          return { ...w, estado: "APROBADO", monto: finalMonto };
-        }
-        return w;
-      })
-    );
+    const target = withdrawRequests.find((w) => w.id === id);
+    const nextWithdraws = withdrawRequests.map((w) => {
+      if (w.id !== id) return w;
+      const finalMonto = approvedAmount !== undefined ? approvedAmount : w.monto;
+      return { ...w, estado: "APROBADO" as const, monto: finalMonto };
+    });
+    setWithdrawRequests(nextWithdraws);
+    emitRoomSync({ withdrawRequests: nextWithdraws });
+    if (target) {
+      const finalMonto = approvedAmount !== undefined ? approvedAmount : target.monto;
+      saveWithdrawRequestToSupabase({ ...target, estado: "APROBADO", monto: finalMonto }).catch(() => {});
+      sendNotificationToSupabase({
+        id: `notif-ret-${Date.now()}`,
+        recipientEmail: target.email.toLowerCase().trim(),
+        type: "PAYMENT",
+        title: "✅ Retiro Pagado",
+        message: `Tu retiro de ${finalMonto.toFixed(2)} VES fue aprobado y transferido.`,
+        createdAt: Date.now(),
+        read: false,
+      }).catch(() => {});
+    }
     addToast({
       title: "Retiro Aprobado",
       message: `Se ha procesado la transferencia del retiro.`,
@@ -1159,18 +1675,36 @@ export default function App() {
   };
 
   const handleRejectWithdraw = (id: string, reason?: string) => {
-    setWithdrawRequests((prev) =>
-      prev.map((w) => {
-        if (w.id === id) {
-          // Refund user balance
-          if (currentUser && currentUser.email.toLowerCase() === w.email.toLowerCase()) {
-            setCurrentUser((u) => (u ? { ...u, balance: (u.balance || 0) + w.monto } : null));
-          }
-          return { ...w, estado: "RECHAZADO", notes: reason };
-        }
-        return w;
-      })
+    const target = withdrawRequests.find((w) => w.id === id);
+    const nextWithdraws = withdrawRequests.map((w) =>
+      w.id === id ? { ...w, estado: "RECHAZADO" as const, notes: reason } : w
     );
+    setWithdrawRequests(nextWithdraws);
+    emitRoomSync({ withdrawRequests: nextWithdraws });
+
+    if (target) {
+      saveWithdrawRequestToSupabase({ ...target, estado: "RECHAZADO", notes: reason }).catch(() => {});
+      const targetEmail = target.email.toLowerCase().trim();
+      let refundedUser: RegisteredUser | null = null;
+      setRegisteredUsers((users) =>
+        users.map((u) => {
+          if (u.email.toLowerCase().trim() === targetEmail) {
+            refundedUser = { ...u, balance: Number(((u.balance || 0) + target.monto).toFixed(2)) };
+            return refundedUser;
+          }
+          return u;
+        })
+      );
+      if (refundedUser) {
+        saveUserToSupabase(refundedUser).catch(() => {});
+      }
+      if (currentUser && currentUser.email.toLowerCase().trim() === targetEmail) {
+        lastLocalUserUpdateRef.current = Date.now();
+        setCurrentUser((u) =>
+          u ? { ...u, balance: Number(((u.balance || 0) + target.monto).toFixed(2)) } : null
+        );
+      }
+    }
     addToast({
       title: "Retiro Rechazado",
       message: `El retiro fue rechazado y el saldo se reintegró al jugador.`,
@@ -1178,12 +1712,170 @@ export default function App() {
     });
   };
 
+  // 23b. Admin User Balance Adjustment, Ban Manager & Profile Update (Synced to Supabase)
+  const handleAdjustUserBalance = useCallback(
+    (email: string, mode: "SET" | "ADD" | "SUBTRACT", amountVES: number, notes?: string) => {
+      const cleanEmail = email.toLowerCase().trim();
+      let updatedUserRecord: RegisteredUser | null = null;
+
+      setRegisteredUsers((prev) =>
+        prev.map((u) => {
+          if (u.email.toLowerCase().trim() !== cleanEmail) return u;
+          const currentBal = Number(u.balance || 0);
+          let nextBal = currentBal;
+          if (mode === "SET") nextBal = Math.max(0, Number(amountVES.toFixed(2)));
+          if (mode === "ADD") nextBal = Number((currentBal + amountVES).toFixed(2));
+          if (mode === "SUBTRACT") nextBal = Number(Math.max(0, currentBal - amountVES).toFixed(2));
+          updatedUserRecord = { ...u, balance: nextBal };
+          return updatedUserRecord;
+        })
+      );
+
+      if (updatedUserRecord) {
+        saveUserToSupabase(updatedUserRecord).catch(() => {});
+      }
+
+      if (currentUser && currentUser.email.toLowerCase().trim() === cleanEmail) {
+        lastLocalUserUpdateRef.current = Date.now();
+        setCurrentUser((u) => {
+          if (!u) return null;
+          const currentBal = Number(u.balance || 0);
+          let nextBal = currentBal;
+          if (mode === "SET") nextBal = Math.max(0, Number(amountVES.toFixed(2)));
+          if (mode === "ADD") nextBal = Number((currentBal + amountVES).toFixed(2));
+          if (mode === "SUBTRACT") nextBal = Number(Math.max(0, currentBal - amountVES).toFixed(2));
+          return { ...u, balance: nextBal };
+        });
+      }
+
+      addToast({
+        title: "💰 Saldo Actualizado en Vivo",
+        message: `${cleanEmail}: ${notes || `Ajuste (${mode}) de ${amountVES.toFixed(2)} VES sincronizado con Supabase.`}`,
+        type: "info",
+      });
+    },
+    [currentUser, addToast]
+  );
+
+  const handleToggleBanUser = useCallback(
+    (email: string, ban: boolean, reason?: string) => {
+      const cleanEmail = email.toLowerCase().trim();
+      const bannedAt = ban ? new Date().toLocaleDateString("es-VE") : undefined;
+
+      try {
+        if (ban) {
+          localStorage.setItem(
+            `chamo_banned_${cleanEmail}`,
+            JSON.stringify({ isBanned: true, bannedReason: reason, bannedAt })
+          );
+        } else {
+          localStorage.removeItem(`chamo_banned_${cleanEmail}`);
+        }
+      } catch {}
+
+      let updatedUserRecord: RegisteredUser | null = null;
+      setRegisteredUsers((prev) =>
+        prev.map((u) => {
+          if (u.email.toLowerCase().trim() !== cleanEmail) return u;
+          updatedUserRecord = {
+            ...u,
+            isBanned: ban,
+            bannedReason: ban ? reason : undefined,
+            bannedAt,
+          };
+          return updatedUserRecord;
+        })
+      );
+
+      if (updatedUserRecord) {
+        saveUserToSupabase(updatedUserRecord).catch(() => {});
+      } else {
+        saveUserToSupabase({
+          id: cleanEmail,
+          name: cleanEmail.split("@")[0],
+          email: cleanEmail,
+          balance: 0,
+          gender: "MALE",
+          isBanned: ban,
+          bannedReason: ban ? reason : undefined,
+          bannedAt,
+          registeredAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
+
+      addToast({
+        title: ban ? "🚫 Usuario Baneado" : "✅ Baneo Removido",
+        message: ban
+          ? `Se suspendió la cuenta ${cleanEmail} en tiempo real.`
+          : `Se reactivó la cuenta ${cleanEmail}.`,
+        type: ban ? "warning" : "info",
+      });
+    },
+    [addToast]
+  );
+
+  const handleUpdateProfile = useCallback(
+    (updates: {
+      name?: string;
+      avatar?: string;
+      pagoMovilPhone?: string;
+      pagoMovilBank?: string;
+      pagoMovilId?: string;
+    }) => {
+      if (!currentUser) return;
+      lastLocalUserUpdateRef.current = Date.now();
+      const updatedUser: UserProfile = {
+        ...currentUser,
+        name: updates.name ?? currentUser.name,
+        avatar: updates.avatar ?? currentUser.avatar,
+        pagoMovilPhone: updates.pagoMovilPhone ?? currentUser.pagoMovilPhone,
+        pagoMovilBank: updates.pagoMovilBank ?? currentUser.pagoMovilBank,
+        pagoMovilId: updates.pagoMovilId ?? currentUser.pagoMovilId,
+      };
+      setCurrentUser(updatedUser);
+
+      if (updatedUser.role === "PLAYER") {
+        const cleanEmail = updatedUser.email.toLowerCase().trim();
+        const regEntry: RegisteredUser = {
+          id: cleanEmail,
+          name: updatedUser.name || cleanEmail.split("@")[0],
+          email: cleanEmail,
+          balance: Number(updatedUser.balance) || 0,
+          gender: updatedUser.gender || "MALE",
+          avatar: updatedUser.avatar || "👤",
+          pagoMovilPhone: updatedUser.pagoMovilPhone,
+          pagoMovilBank: updatedUser.pagoMovilBank,
+          pagoMovilId: updatedUser.pagoMovilId,
+          registeredAt: new Date().toISOString(),
+          isOnline: true,
+          stats: {
+            cartones: updatedUser.stats?.cartones || 0,
+            bingos: updatedUser.stats?.bingos || 0,
+            victorias: updatedUser.stats?.victorias || 0,
+          },
+        };
+        setRegisteredUsers((prev) =>
+          prev.map((u) => (u.email.toLowerCase().trim() === cleanEmail ? { ...u, ...regEntry } : u))
+        );
+        saveUserToSupabase(regEntry).catch(() => {});
+      }
+
+      addToast({
+        title: "Perfil Actualizado",
+        message: "Tus datos se sincronizaron en la nube.",
+        type: "info",
+      });
+    },
+    [currentUser, addToast]
+  );
+
   // 24. Maintenance Mode Toggle
   const handleToggleMaintenance = (enabled: boolean) => {
     setIsMaintenanceMode(enabled);
     try {
       localStorage.setItem("chamo_maintenance_v1", enabled ? "true" : "false");
     } catch {}
+    emitRoomSync({ isMaintenanceMode: enabled });
     addToast({
       title: enabled ? "Modo Mantenimiento Activado" : "Mantenimiento Desactivado",
       message: enabled
@@ -1198,21 +1890,25 @@ export default function App() {
     return allCards.find((c) => c.id === activeCartonId) || allCards[0];
   }, [allCards, activeCartonId]);
 
-  // Online players list (Zero bots: only genuine registered players)
+  // Online players list (Zero bots: combines Supabase Presence + registered players)
   const onlinePlayers: OnlinePlayer[] = useMemo(() => {
     return registeredUsers
       .filter((u) => u && u.email && !isBotAccount(u.email, u.id) && (u as any).role !== "ADMIN")
-      .slice(0, 12)
-      .map((u, i) => ({
-        id: u.id || `p-${i}`,
-        name: u.name || u.email.split("@")[0],
-        email: u.email,
-        avatar: u.avatar || "👤",
-        isOnline: u.isOnline !== false,
-        status: u.isOnline !== false ? "En Sala" : "Desconectado",
-        cartonesCount: u.stats?.cartones || 1,
-      }));
-  }, [registeredUsers]);
+      .slice(0, 25)
+      .map((u, i) => {
+        const clean = u.email.toLowerCase().trim();
+        const isLiveOnline = Boolean(realtimePresenceMap[clean]) || u.isOnline === true;
+        return {
+          id: u.id || `p-${i}`,
+          name: u.name || clean.split("@")[0],
+          email: u.email,
+          avatar: u.avatar || "👤",
+          isOnline: isLiveOnline,
+          status: isLiveOnline ? "En Sala" : "Desconectado",
+          cartonesCount: u.stats?.cartones || 1,
+        };
+      });
+  }, [registeredUsers, realtimePresenceMap]);
 
   // Not authenticated
   if (!currentUser) {
@@ -1276,14 +1972,22 @@ export default function App() {
           plataEnJuego={plataEnJuego}
           totalCartonesEnJuego={purchasedCardIds.length}
           cartonPrice={cartonPrice}
-          onUpdateCartonPrice={setCartonPrice}
+          onUpdateCartonPrice={(newPrice) => {
+            setCartonPrice(newPrice);
+            try {
+              localStorage.setItem("chamo_carton_price_v1", String(newPrice));
+            } catch {}
+            emitRoomSync({ cartonPrice: newPrice });
+          }}
           onUpdatePlataEnJuego={handleUpdatePlataEnJuego}
           adminEarnings={adminEarnings}
           rechargeRequests={rechargeRequests}
           withdrawRequests={withdrawRequests}
           history={history}
           registeredUsers={registeredUsers}
-          onRefreshUsers={() => {}}
+          onRefreshUsers={() => {
+            emitRoomSync({}, true);
+          }}
           currentWonGame={currentWonGame}
           wonGamesHistory={wonGamesHistory}
           onSetPrizeAndPay={(gameId, amountVES) => {
@@ -1317,6 +2021,7 @@ export default function App() {
               });
 
               if (currentUser && currentUser.email.toLowerCase() === targetWinnerEmail.toLowerCase()) {
+                lastLocalUserUpdateRef.current = Date.now();
                 const newBal = Number(((currentUser.balance || 0) + winnerAmount).toFixed(2));
                 const newWins = (currentUser.stats?.victorias ?? currentUser.stats?.bingos ?? 0) + 1;
                 const updated = {
@@ -1368,6 +2073,14 @@ export default function App() {
             setAutoMode(false);
             setCurrentWonGame(null);
 
+            emitRoomSync({
+              purchasedCardIds: [],
+              drawnBalls: [],
+              currentBall: null,
+              autoMode: false,
+              currentWonGame: null,
+            });
+
             addToast({
               title: "🎉 Premio Liquidado y Acreditado (80%)",
               message: `Se han acreditado +${winnerAmount.toFixed(2)} VES automáticamente al ganador. Ganancia Admin: +${adminFee.toFixed(2)} VES (20%) registrada en Dinero por Partida. Todos los cartones han vuelto a la tienda.`,
@@ -1375,6 +2088,8 @@ export default function App() {
             });
           }}
           onRejectWin={(_gameId) => {
+            setCurrentWonGame(null);
+            emitRoomSync({ currentWonGame: null });
             addToast({
               title: "Victoria Declinada",
               message: `Se ha declinado la ganancia del juego.`,
@@ -1385,23 +2100,54 @@ export default function App() {
           roomSeconds={roomSeconds}
           configuredRoomDuration={configuredRoomDuration}
           isRoomTimerPaused={isRoomTimerPaused}
-          onUpdateRemainingSeconds={setRoomSeconds}
-          onUpdateConfiguredRoomDuration={setConfiguredRoomDuration}
-          onTogglePauseRoomTimer={() => setIsRoomTimerPaused((p) => !p)}
-          onResetRoomTimer={() => setRoomSeconds(configuredRoomDuration)}
-          onAdjustRemainingSeconds={(delta) =>
-            setRoomSeconds((prev) => Math.max(10, prev + delta))
-          }
+          onUpdateRemainingSeconds={(sec) => {
+            setRoomSeconds(sec);
+            emitRoomSync({ roomSeconds: sec });
+          }}
+          onUpdateConfiguredRoomDuration={(dur) => {
+            setConfiguredRoomDuration(dur);
+            emitRoomSync({ configuredRoomDuration: dur });
+          }}
+          onTogglePauseRoomTimer={() => {
+            setIsRoomTimerPaused((p) => {
+              const next = !p;
+              emitRoomSync({ isRoomTimerPaused: next, roomSeconds });
+              return next;
+            });
+          }}
+          onResetRoomTimer={() => {
+            setRoomSeconds(configuredRoomDuration);
+            emitRoomSync({ roomSeconds: configuredRoomDuration });
+          }}
+          onAdjustRemainingSeconds={(delta) => {
+            setRoomSeconds((prev) => {
+              const next = Math.max(10, prev + delta);
+              emitRoomSync({ roomSeconds: next });
+              return next;
+            });
+          }}
           autoMode={autoMode}
           drawIntervalSeconds={drawIntervalSeconds}
-          onChangeDrawInterval={setDrawIntervalSeconds}
+          onChangeDrawInterval={(sec) => {
+            setDrawIntervalSeconds(sec);
+            emitRoomSync({ drawIntervalSeconds: sec });
+          }}
           onDrawNextBall={handleDrawNextBall}
           onResetTombola={handleResetTombola}
-          onToggleAutoMode={() => setAutoMode((a) => !a)}
+          onToggleAutoMode={() => {
+            setAutoMode((a) => {
+              const next = !a;
+              emitRoomSync({ autoMode: next });
+              return next;
+            });
+          }}
           onApproveRecharge={handleApproveRecharge}
           onRejectRecharge={handleRejectRecharge}
           onApproveWithdraw={handleApproveWithdraw}
           onRejectWithdraw={handleRejectWithdraw}
+          onAdjustUserBalance={handleAdjustUserBalance}
+          onToggleBanUser={handleToggleBanUser}
+          onUpdateProfile={handleUpdateProfile}
           isMaintenanceMode={isMaintenanceMode}
           onToggleMaintenance={handleToggleMaintenance}
           torneoConfig={torneoConfig}
@@ -1444,6 +2190,7 @@ export default function App() {
           onCheckBingo={handleCheckBingo}
           onBuyCarton={handleBuyCarton}
           onSelectCartonId={setActiveCartonId}
+          onUpdateProfile={handleUpdateProfile}
           onOpenRecharge={() => setRechargeModalOpen(true)}
           onOpenWithdraw={() => setWithdrawModalOpen(true)}
           onOpenMyCartons={() => setMyCartonsModalOpen(true)}

@@ -24,6 +24,7 @@ import {
   sendMessageToSupabase,
   purgeSundayHistoryFromSupabase,
   getLatestSundayMidnight,
+  hasExpressBackend,
 } from "../supabase";
 
 interface Props {
@@ -245,18 +246,20 @@ export const PlayerChatModal: React.FC<Props> = ({
 
     // Opcionalmente notificar también al servidor Node para consistencia en memoria
     try {
-      await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          senderEmail: newMsg.senderEmail,
-          senderName: newMsg.senderName,
-          senderAvatar: newMsg.senderAvatar,
-          role: newMsg.role,
-          text: newMsg.text,
-          badge: newMsg.badge,
-        }),
-      });
+      if (await hasExpressBackend()) {
+        await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            senderEmail: newMsg.senderEmail,
+            senderName: newMsg.senderName,
+            senderAvatar: newMsg.senderAvatar,
+            role: newMsg.role,
+            text: newMsg.text,
+            badge: newMsg.badge,
+          }),
+        });
+      }
     } catch {} finally {
       setIsSending(false);
     }

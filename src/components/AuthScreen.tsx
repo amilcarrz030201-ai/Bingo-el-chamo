@@ -6,7 +6,7 @@ import { BINGO_LOGO_SRC } from "../constants/logo";
 import { PRESET_AVATARS, compressImageFile } from "../utils/imageUtils";
 import { ChristmasLights } from "./ChristmasLights";
 import { ChristmasTree } from "./ChristmasTree";
-import { signInWithSupabase, signUpWithSupabase, upsertSupabaseProfile, supabase, saveUserToSupabase } from "../supabase";
+import { signInWithSupabase, signUpWithSupabase, upsertSupabaseProfile, supabase, saveUserToSupabase, fetchUserFromSupabaseByEmail } from "../supabase";
 import { isBotAccount } from "../data/communityUsers";
 
 interface Props {
@@ -266,36 +266,27 @@ export const AuthScreen: React.FC<Props> = ({ onLoginSuccess }) => {
           console.warn("Error registering in Supabase:", supaErr);
         }
       } else {
-        // Tab is "login": Authenticate with Supabase
+        // Tab is "login": Authenticate with Supabase & hydrate full profile
         try {
           const authRes = await signInWithSupabase(cleanEmail, cleanPass);
-          if (authRes.success) {
-            // Read remote profile data from Supabase!
-            try {
-              const { data: supaProfile } = await supabase
-                .from("profiles")
-                .select("*")
-                .eq("email", cleanEmail)
-                .maybeSingle();
+          const supaRemote = await fetchUserFromSupabaseByEmail(cleanEmail);
 
-              if (supaProfile) {
-                if (supaProfile.name) formattedName = supaProfile.name;
-                if (typeof supaProfile.balance === "number") existingBalance = supaProfile.balance;
-                if (supaProfile.avatar) userAvatar = supaProfile.avatar;
-                if (supaProfile.pago_movil_phone) userPagoPhone = supaProfile.pago_movil_phone;
-                if (supaProfile.pago_movil_bank) userPagoBank = supaProfile.pago_movil_bank;
-                if (supaProfile.pago_movil_id) userPagoId = supaProfile.pago_movil_id;
-                if (supaProfile.gender) userGender = supaProfile.gender;
-              }
-            } catch (readErr) {
-              console.warn("Supabase profile read notice:", readErr);
-            }
-          } else {
+          if (supaRemote) {
+            if (supaRemote.name) formattedName = supaRemote.name;
+            if (typeof supaRemote.balance === "number") existingBalance = supaRemote.balance;
+            if (supaRemote.avatar) userAvatar = supaRemote.avatar;
+            if (supaRemote.pagoMovilPhone) userPagoPhone = supaRemote.pagoMovilPhone;
+            if (supaRemote.pagoMovilBank) userPagoBank = supaRemote.pagoMovilBank;
+            if (supaRemote.pagoMovilId) userPagoId = supaRemote.pagoMovilId;
+            if (supaRemote.gender) userGender = supaRemote.gender;
+          }
+
+          if (!authRes.success) {
             console.warn("Supabase login notice:", authRes.error);
-            // Si el usuario existe localmente (jugador recurrente antes de Supabase), permitir acceso
+            // Permitir acceso si el perfil existe en Supabase ('profiles'/'users') o en el registro local
             const localRegistry = localStorage.getItem("chamo_registered_users_v2");
-            const isLocal = localRegistry && localRegistry.toLowerCase().includes(cleanEmail);
-            if (!isLocal) {
+            const isKnownUser = Boolean(supaRemote) || Boolean(localRegistry && localRegistry.toLowerCase().includes(cleanEmail));
+            if (!isKnownUser) {
               if (authRes.error && authRes.error.toLowerCase().includes("invalid login credentials")) {
                 setFormError("Correo o contraseña incorrectos. Si aún no tienes cuenta en Supabase, pulsa 'Crear Cuenta' para registrarte.");
                 setIsSubmitting(false);
