@@ -706,7 +706,7 @@ export default function App() {
       isMounted = false;
       if (interval) clearInterval(interval);
     };
-  } []);
+  
 
   // 14. Presence Heartbeat (Supabase Realtime Presence ALWAYS + Express fallback if available)
   useEffect(() => {
