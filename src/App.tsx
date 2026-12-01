@@ -701,43 +701,7 @@ export default function App() {
     };
   }, [currentUser?.email, currentUser?.role, addToast]);
 
-  // 13. Optional Express Backend Torneo Sync (skipped automatically on GitHub Pages / WebIntoApp)
-  useEffect(() => {
-    let isMounted = true;
-    let interval: ReturnType<typeof setInterval> | null = null;
-
-    hasExpressBackend().then((hasBackend) => {
-      if (!isMounted || !hasBackend) return;
-
-      const fetchTorneoStatus = async () => {
-        try {
-          const res = await fetch("/api/torneo");
-          if (res.ok) {
-            const data = await res.json();
-            if (isMounted && data && typeof data.isEnabled === "boolean") {
-              setTorneoConfig((prev) => {
-                if (
-                  prev.isEnabled !== data.isEnabled ||
-                  prev.prizeVES !== data.prizeVES ||
-                  prev.registeredCount !== data.registeredCount ||
-                  prev.lastUpdated !== data.lastUpdated
-                ) {
-                  try {
-                    localStorage.setItem("chamo_torneo_config_v1", JSON.stringify(data));
-                  } catch {}
-                  return data;
-                }
-                return prev;
-              });
-            }
-          }
-        } catch {}
-      };
-
-      fetchTorneoStatus();
-      interval = setInterval(fetchTorneoStatus, 6000);
-    });
-
+  
     return () => {
       isMounted = false;
       if (interval) clearInterval(interval);
