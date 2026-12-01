@@ -97,13 +97,7 @@
         window.addEventListener('unhandledrejection', function (e) {
           if (e && e.reason) showBootError(e.reason.message || String(e.reason));
         });
-        setTimeout(function () {
-          var root = document.getElementById('root');
-          if (root && root.getAttribute('data-mounted') !== 'true') {
-            showBootError(lastBootErr || 'El visor WebView tardó demasiado o bloqueó el arranque.');
-          }
-        }, 10000);
-      })();
+        
     </script>
   </head>
   <body class="bg-slate-950 text-slate-100 min-h-screen">
