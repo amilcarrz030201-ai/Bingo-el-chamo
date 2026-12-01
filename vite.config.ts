@@ -39,7 +39,7 @@ function webViewClassicSingleFilePlugin(): Plugin {
 
 export default defineConfig(() => {
   return {
-    base: '/Bingo-el-chamo/',
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
